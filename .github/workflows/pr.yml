@@ -59,6 +59,10 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Testes da catraca
         run: npm run test:catraca
+      - name: Testes da resolução de conflito
+        # O lint da checagem da IA de conflito (.github/lyx-conflito/), que os
+        # fronts rodam pelo lyx-checar-resolucao-ia.yml.
+        run: npm run test:conflito
 
   front-audit:
     # O pacote @lyxai/front-audit que os fronts instalam (eslint, preset do

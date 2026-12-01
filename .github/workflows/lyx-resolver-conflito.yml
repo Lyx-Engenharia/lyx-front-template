@@ -1,0 +1,224 @@
+name: Resolver conflito (reusable)
+
+# ─── REUSABLE WORKFLOW: resolução mecânica de conflito nos fronts ─────────
+# (30/11/2026, TB-4483). O front chama via .github/workflows/resolver-conflito.yml
+# (modelo em consumidor/resolver-conflito.yml). Quem dispara é o agente de PRs
+# (lyx-pr-agent), uma vez por head da PR e da main, quando a PR fica em
+# conflito com a main.
+#
+# O contrato com o agente é o do monolito (resolver-conflito.yml do
+# lyx-monolith, e resolver-conflito-laco.ts no lyx-pr-agent):
+#   - o título do run, "resolver-conflito pr=<n> main=<sha>", vem de quem chama:
+#     é por ele que o agente acha o run;
+#   - conflito só no package-lock.json é mecânico: o merge da main na PR, com o
+#     lockfile da main regenerado pelo npm a partir do package.json juntado, vai
+#     para a branch lateral conflito/pr-<n>-<main curta>, num commit com os pais
+#     [head da PR, main] e a mensagem fixa "resolve conflito com a main
+#     (automático)". Quem avança a branch da PR é o agente, com a chave dele,
+#     para o CI da PR rodar;
+#   - qualquer outro conflito: o run termina verde, sem lateral, e o agente passa
+#     a PR para a IA, que resolve e pede a checagem (lyx-checar-resolucao-ia.yml).
+# Nada aqui mergeia, força push, reescreve histórico ou comenta na PR: quem fala
+# na PR é o agente.
+#
+# Dois jobs, como no monolito:
+#   - resolver, sem escrita: o npm roda num container que só enxerga a pasta da
+#     PR e a de saída. O run é da ref main, e código da PR rodando no runner
+#     alcançaria o token de runtime do Actions e gravaria cache no escopo da
+#     main, que todo workflow do front restaura. O npm roda com --ignore-scripts
+#     e --package-lock-only: resolve versões, não baixa nem executa pacote;
+#   - publicar, com escrita: confere a resolução só com git (os dois pais, a
+#     mensagem, e a árvore igual à do merge do git fora o package-lock.json) e
+#     empurra a lateral.
+# O resultado.json do container é dado, nunca comando: nenhum ${{ }} dele entra
+# num run:, e o resultado só segue se for um dos conhecidos.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Número da PR
+        type: string
+        required: true
+      main:
+        description: Commit da main que o agente viu
+        type: string
+        required: true
+      node-version:
+        description: Versão do Node do container que regenera o package-lock.json
+        type: string
+        default: '24'
+
+permissions: {}
+
+jobs:
+  resolver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      seguir: ${{ steps.pr.outputs.seguir }}
+      head: ${{ steps.pr.outputs.head }}
+    steps:
+      - name: Dados da PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          MAIN: ${{ inputs.main }}
+        run: |
+          set -eu
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr inválida"; exit 1;; esac
+          case "$MAIN" in *[!0-9a-f]*) echo "::error::main inválida"; exit 1;; esac
+          [ "${#MAIN}" -eq 40 ] || { echo "::error::main inválida"; exit 1; }
+          j=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json state,isDraft,isCrossRepository,baseRefName,headRefOid)
+          ok=$(echo "$j" | jq -r 'if .state=="OPEN" and (.isDraft|not) and (.isCrossRepository|not) and .baseRefName=="main" then "sim" else "nao" end')
+          echo "seguir=$ok" >> "$GITHUB_OUTPUT"
+          echo "head=$(echo "$j" | jq -r .headRefOid)" >> "$GITHUB_OUTPUT"
+          [ "$ok" = sim ] || echo "PR fechada, em rascunho, de fork ou fora da main: nada a fazer"
+
+      - uses: actions/checkout@v4
+        if: steps.pr.outputs.seguir == 'sim'
+        with:
+          ref: ${{ steps.pr.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # O roteiro vem deste workflow (do template), nunca da PR, e fica fora da
+      # pasta de saída, só para leitura. A pasta de saída é uma pasta própria,
+      # nunca o RUNNER_TEMP inteiro: é nele que o runner guarda os arquivos de
+      # comando do passo (GITHUB_ENV e outros).
+      - name: Resolver, isolado num container
+        if: steps.pr.outputs.seguir == 'sim'
+        env:
+          HEAD_DA_PR: ${{ steps.pr.outputs.head }}
+          MAIN: ${{ inputs.main }}
+          NODE_VERSION: ${{ inputs.node-version }}
+        run: |
+          set -eu
+          case "$NODE_VERSION" in ''|*[!0-9.]*) echo "::error::node-version inválida"; exit 1;; esac
+          mkdir -p "$RUNNER_TEMP/ferramenta" "$RUNNER_TEMP/saida"
+          cat > "$RUNNER_TEMP/ferramenta/resolver.sh" <<'ROTEIRO'
+          set -eu
+          saida() {
+            node -e 'require("fs").writeFileSync("/saida/resultado.json", JSON.stringify({ resultado: process.argv[1], motivo: process.argv[2] || "" }))' "$1" "${2:-}"
+            echo "resultado: $1 (${2:-})"
+          }
+          git config --global --add safe.directory /w
+          git config --global user.name "lyx-pr-agent"
+          git config --global user.email "lyx-pr-agent@users.noreply.github.com"
+          git checkout -q --detach "$HEAD_DA_PR"
+          if ! git cat-file -e "$MAIN^{commit}" 2>/dev/null; then saida falhou "o commit da main não veio no checkout"; exit 0; fi
+          if git merge-base --is-ancestor "$MAIN" HEAD; then saida sem_conflito "a PR já tem esta main"; exit 0; fi
+          if git merge -q --no-ff --no-commit "$MAIN" >/dev/null 2>&1; then
+            git merge --abort
+            saida sem_conflito "a main entra na PR sem conflito"
+            exit 0
+          fi
+          conflitos=$(git diff --name-only --diff-filter=U | sort -u)
+          if [ "$conflitos" != "package-lock.json" ]; then
+            git merge --abort || true
+            saida nao_mecanico "conflito em: $(echo "$conflitos" | tr '\n' ' ' | cut -c1-250)"
+            exit 0
+          fi
+          # Só o lockfile: fica o da main, e o npm junta nele o que o package.json
+          # juntado pede (as dependências que a PR trouxe).
+          git checkout --theirs -- package-lock.json
+          if ! npm install --package-lock-only --ignore-scripts --no-audit --no-fund > /tmp/npm.log 2>&1; then
+            tail -n 30 /tmp/npm.log
+            git merge --abort || true
+            saida falhou "o npm não regenerou o package-lock.json"
+            exit 0
+          fi
+          git add package-lock.json
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then git merge --abort || true; saida falhou "ficou arquivo em conflito"; exit 0; fi
+          git commit -q --no-verify -m "resolve conflito com a main (automático)"
+          git bundle create -q /saida/resolucao.bundle HEAD "^$HEAD_DA_PR" "^$MAIN"
+          saida resolvido "package-lock.json da main regenerado pelo npm com o package.json juntado"
+          ROTEIRO
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/saida:/saida" -v "$RUNNER_TEMP/ferramenta:/ferramenta:ro" -w /w \
+            -e HEAD_DA_PR -e MAIN -e CI=true \
+            "mirror.gcr.io/library/node:${NODE_VERSION}-bookworm" sh /ferramenta/resolver.sh
+
+      - uses: actions/upload-artifact@v4
+        if: steps.pr.outputs.seguir == 'sim'
+        with:
+          name: resolucao
+          path: |
+            ${{ runner.temp }}/saida/resultado.json
+            ${{ runner.temp }}/saida/resolucao.bundle
+          if-no-files-found: warn
+          retention-days: 3
+
+  publicar:
+    needs: resolver
+    if: needs.resolver.outputs.seguir == 'sim'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: resolucao
+          path: ${{ runner.temp }}/resolucao
+
+      # A conferência é só com git, e o que chega do container passa por ela
+      # inteira antes do push: os pais [head da PR, main], a mensagem fixa, o
+      # conflito do merge só no package-lock.json, a árvore igual à do merge do
+      # git fora o package-lock.json, e o lockfile um JSON válido. O resultado só
+      # segue (para o log e o case) se for um dos conhecidos, e o motivo vai para
+      # o log numa linha só, sem caractere de controle.
+      - name: Conferir e publicar
+        env:
+          PR: ${{ inputs.pr }}
+          MAIN: ${{ inputs.main }}
+          HEAD_DA_PR: ${{ needs.resolver.outputs.head }}
+          DIR: ${{ runner.temp }}/resolucao
+        run: |
+          set -eu
+          if jq -e -s 'length == 1 and (.[0] | type) == "object"' "$DIR/resultado.json" > /dev/null 2>&1; then
+            r=$(jq -r '.resultado | strings' "$DIR/resultado.json")
+            motivo=$(jq -r '(.motivo // "") | tostring | gsub("[[:cntrl:]]"; " ") | .[0:300]' "$DIR/resultado.json")
+          else
+            r=desconhecido
+            motivo='o resultado.json não é um objeto JSON só'
+          fi
+          case "$r" in resolvido|sem_conflito|nao_mecanico|falhou) ;; *) r=desconhecido ;; esac
+          echo "resultado: $r ($motivo)"
+          if [ "$r" != resolvido ]; then
+            case "$r" in
+              nao_mecanico) echo "o conflito não é só do package-lock.json: o agente passa a PR para a IA" ;;
+              falhou) echo "a resolução falhou: o agente passa a PR para a IA" ;;
+              *) echo "nada a publicar" ;;
+            esac
+            exit 0
+          fi
+          git fetch -q origin "$HEAD_DA_PR"
+          git fetch -q "$DIR/resolucao.bundle" HEAD:refs/resolucao
+          commit=$(git rev-parse refs/resolucao)
+          pais=$(git rev-list --parents -n 1 "$commit" | cut -d' ' -f2-)
+          [ "$pais" = "$HEAD_DA_PR $MAIN" ] || { echo "::error::os pais da resolução não são [head da PR, main]"; exit 1; }
+          [ "$(git log -1 --format=%B "$commit" | sed '/^[[:space:]]*$/d')" = "resolve conflito com a main (automático)" ] \
+            || { echo "::error::a mensagem da resolução não é a fixa"; exit 1; }
+          set +e
+          arvore=$(git merge-tree --write-tree --name-only --no-messages "$HEAD_DA_PR" "$MAIN")
+          s=$?
+          set -e
+          [ "$s" -eq 1 ] || { echo "::error::o merge da main na PR não deu conflito aqui (saída $s)"; exit 1; }
+          emConflito=$(echo "$arvore" | tail -n +2 | sed '/^$/d' | sort -u)
+          [ "$emConflito" = "package-lock.json" ] || { echo "::error::o conflito não é só no package-lock.json: $emConflito"; exit 1; }
+          diferentes=$(git diff --name-only "$(echo "$arvore" | head -n 1)" "$commit^{tree}")
+          [ "$diferentes" = "package-lock.json" ] || { echo "::error::a resolução muda mais que o package-lock.json: $diferentes"; exit 1; }
+          git show "$commit:package-lock.json" | node -e 'JSON.parse(require("fs").readFileSync(0, "utf8"))' \
+            || { echo "::error::o package-lock.json da resolução não é JSON válido"; exit 1; }
+          git push -q origin "$commit:refs/heads/conflito/pr-$PR-${MAIN:0:9}"
+          echo "publicado em conflito/pr-$PR-${MAIN:0:9}: $commit"

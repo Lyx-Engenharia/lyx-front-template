@@ -1,0 +1,54 @@
+name: Checar resolução por IA
+
+# Modelo do .github/workflows/checar-resolucao-ia.yml de um front (30/11/2026).
+# Quem dispara é o agente de PRs, depois que a IA dele resolve o conflito de uma
+# PR com a main numa branch lateral: a checagem roda instalação, typecheck, lint
+# e os testes dos arquivos, e só com ela verde o agente avança a PR. A lógica
+# mora no lyx-front-template: não copie a definição para cá.
+#
+# O nome do arquivo, o run-name, os inputs e o id do job (checar) são o contrato
+# com o agente: o job aparece no run como "checar / checar", e o agente lê os
+# passos dele pelo nome.
+run-name: "checar-resolucao-ia pr=${{ inputs.pr }} main=${{ inputs.main }}${{ inputs.sha && format(' lateral={0}', inputs.sha) || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Número da PR
+        required: true
+        type: string
+      ramo:
+        description: Branch lateral com o merge resolvido pela IA
+        required: true
+        type: string
+      main:
+        description: Commit da main do merge
+        required: true
+        type: string
+      arquivos:
+        description: Arquivos que a IA reescreveu, separados por vírgula (de 1 a 30)
+        required: true
+        type: string
+      sha:
+        description: Commit da lateral que o agente publicou (opcional; com ele, o checkout tem que cair nesse commit)
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: checar-resolucao-ia-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  checar:
+    permissions:
+      contents: read
+    uses: Lyx-Engenharia/lyx-front-template/.github/workflows/lyx-checar-resolucao-ia.yml@main
+    with:
+      pr: ${{ inputs.pr }}
+      ramo: ${{ inputs.ramo }}
+      main: ${{ inputs.main }}
+      arquivos: ${{ inputs.arquivos }}
+      sha: ${{ inputs.sha }}

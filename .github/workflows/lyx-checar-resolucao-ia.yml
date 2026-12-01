@@ -1,0 +1,254 @@
+name: Checar resolução por IA (reusable)
+
+# ─── REUSABLE WORKFLOW: checagem da resolução de conflito por IA nos fronts ───
+# (30/11/2026, TB-4483). O front chama via .github/workflows/checar-resolucao-ia.yml
+# (modelo em consumidor/checar-resolucao-ia.yml). Quem dispara é o agente de PRs:
+# a IA resolveu o conflito de uma PR com a main, o agente publicou o merge numa
+# branch LATERAL conflito-ia/pr-<n>-<main curta> (nunca na branch da PR) e pede
+# aqui só a resposta "passaria ou não". Com a checagem verde, o agente avança a
+# branch da PR para a lateral.
+#
+# O contrato com o agente é o do monolito (checar-resolucao-ia.yml do
+# lyx-monolith, e vereditoDaChecagem em src/conflito-ia.ts no lyx-pr-agent):
+#   - o título do run vem de quem chama, com lateral=<sha> quando o agente manda
+#     o sha: é por ele que o agente acha o run e confere o commit;
+#   - o job se chama `checar`. No run ele aparece como "checar / checar" (o job
+#     de quem chama e o deste), e o agente acha pelo último pedaço;
+#   - o NOME do primeiro passo que falhou diz quem falhou:
+#       "Instalar dependências", "Typecheck", "Lint" ou "Specs dos arquivos": o
+#       código resolvido não passa, e o agente tenta de novo com o trecho do log
+#       desse passo, ou devolve a PR para quem aprova;
+#       qualquer outro passo, inclusive "Sem memória": a checagem não rodou, e o
+#       agente não culpa a PR.
+#     Trocar o nome de um desses passos quebra o contrato.
+#
+# A lateral tem código da PR. Por isso o job é só de leitura, o checkout não
+# guarda credencial, e tudo o que roda código (npm, tsc, eslint, vitest) roda
+# num container que só enxerga a pasta da lateral e a ferramenta, só leitura:
+# sem token, sem cache, sem o runner. Nada aqui escreve no repo.
+#
+# O que roda é o que o CI dos fronts (lyx-audit.yml) roda, nos arquivos da IA:
+#   - Instalar dependências: npm ci; lock fora de sincronia cai no npm install,
+#     como no lyx-audit. Duas tentativas, para falha passageira de rede não
+#     culpar a PR;
+#   - Typecheck: npm run typecheck (tsc --noEmit no front sem o script);
+#   - Lint: a catraca da resolução (.github/lyx-conflito/lint-da-resolucao.mjs):
+#     a junção não pode trazer erro de lint que nenhum dos dois lados tinha;
+#   - Specs dos arquivos: os testes do vitest dos arquivos que a IA reescreveu
+#     (o próprio arquivo de teste, ou o .test/.spec ao lado dele).
+# Container morto pelo sistema (exit 137) não reprova o passo da checagem: o
+# passo anota a falta de memória, os seguintes não rodam, e quem falha é o
+# "Sem memória", o último.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Número da PR
+        type: string
+        required: true
+      ramo:
+        description: Branch lateral com o merge resolvido pela IA
+        type: string
+        required: true
+      main:
+        description: Commit da main do merge
+        type: string
+        required: true
+      arquivos:
+        description: Arquivos que a IA reescreveu, separados por vírgula (de 1 a 30)
+        type: string
+        required: true
+      sha:
+        description: Commit da lateral que o agente publicou (opcional; com ele, o checkout tem que cair nesse commit)
+        type: string
+        required: false
+        default: ''
+      node-version:
+        description: Versão do Node do container (a do pr.yml dos fronts é a 24)
+        type: string
+        default: '24'
+      next-public-api-url:
+        description: Valor de NEXT_PUBLIC_API_URL para o typecheck e os testes, como no lyx-audit
+        type: string
+        default: 'http://localhost:3000'
+      runs-on:
+        description: Runner do job
+        type: string
+        default: 'ubuntu-latest'
+
+permissions: {}
+
+jobs:
+  checar:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Validar a entrada
+        env:
+          PR: ${{ inputs.pr }}
+          RAMO: ${{ inputs.ramo }}
+          MAIN: ${{ inputs.main }}
+          ARQUIVOS: ${{ inputs.arquivos }}
+          SHA: ${{ inputs.sha }}
+          NODE_VERSION: ${{ inputs.node-version }}
+        run: |
+          set -euf
+          [ -z "$SHA" ] || echo "$SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::sha inválido"; exit 1; }
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr inválida"; exit 1;; esac
+          echo "$RAMO" | grep -Eq '^conflito-ia/pr-[0-9]+-[0-9a-f]{9}$' || { echo "::error::ramo inválido"; exit 1; }
+          case "$RAMO" in "conflito-ia/pr-$PR-"*) ;; *) echo "::error::o ramo não é da PR"; exit 1;; esac
+          echo "$MAIN" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::main inválida"; exit 1; }
+          [ "${MAIN:0:9}" = "${RAMO##*-}" ] || { echo "::error::o ramo não é desta main"; exit 1; }
+          case "$NODE_VERSION" in ''|*[!0-9.]*) echo "::error::node-version inválida"; exit 1;; esac
+          n=0
+          for f in $(echo "$ARQUIVOS" | tr ',' ' '); do
+            n=$((n + 1))
+            # [ e ( entram: rota do Next (app/(grupo)/[id]/page.tsx). O set -f tira o glob.
+            echo "$f" | grep -Eq '^[][A-Za-z0-9._/@()-]+$' || { echo "::error::arquivo inválido"; exit 1; }
+            # Só o segmento ".." é travessia: a rota pega-tudo do Next ([...rota]) tem "..." no nome.
+            case "/$f/" in */../*|*/./*|//*) echo "::error::arquivo inválido"; exit 1;; esac
+          done
+          [ "$n" -ge 1 ] && [ "$n" -le 30 ] || { echo "::error::de 1 a 30 arquivos"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ramo }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Conferir a lateral
+        env:
+          MAIN: ${{ inputs.main }}
+          ARQUIVOS: ${{ inputs.arquivos }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euf
+          if [ -n "$SHA" ] && [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::error::a lateral não está no commit que o agente publicou"; exit 1
+          fi
+          [ "$(git rev-parse HEAD^2)" = "$MAIN" ] || { echo "::error::a lateral não é o merge da main"; exit 1; }
+          for f in $(echo "$ARQUIVOS" | tr ',' ' '); do
+            [ -f "$f" ] || { echo "::error::$f não está na lateral"; exit 1; }
+            if grep -nE '^(<<<<<<<|=======|>>>>>>>)( |$)' "$f"; then echo "::error::marcador de conflito em $f"; exit 1; fi
+          done
+
+      # Os scripts da checagem vêm deste repo, no mesmo commit deste workflow
+      # (job.workflow_sha), como os da catraca no lyx-audit, e saem do workspace
+      # antes de qualquer código da lateral rodar.
+      - name: Ferramenta da checagem
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository || 'Lyx-Engenharia/lyx-front-template' }}
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .lyx-conflito-template
+          sparse-checkout: .github/lyx-conflito/*.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Preparar o container
+        env:
+          NODE_VERSION: ${{ inputs.node-version }}
+          NEXT_PUBLIC_API_URL: ${{ inputs.next-public-api-url }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/ferramenta"
+          cp .lyx-conflito-template/.github/lyx-conflito/*.mjs "$RUNNER_TEMP/ferramenta/"
+          rm -rf .lyx-conflito-template
+          test -f "$RUNNER_TEMP/ferramenta/lint-da-resolucao.mjs"
+          # As variáveis que o container recebe ficam num arquivo do runner, fora
+          # da pasta da lateral (a única que o container enxerga, além da ferramenta).
+          {
+            echo "CI=true"
+            echo "NEXT_TELEMETRY_DISABLED=1"
+            echo "NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL"
+          } > "$RUNNER_TEMP/ci.env"
+          echo "IMAGEM=mirror.gcr.io/library/node:${NODE_VERSION}-bookworm" >> "$GITHUB_ENV"
+          docker pull -q "mirror.gcr.io/library/node:${NODE_VERSION}-bookworm"
+
+      - name: Instalar dependências
+        run: |
+          if [ -s "$RUNNER_TEMP/sem-memoria" ]; then echo "pulado: faltou memória antes"; exit 0; fi
+          set +e
+          for tentativa in 1 2; do
+            docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w --env-file "$RUNNER_TEMP/ci.env" "$IMAGEM" sh -c '
+              set -u
+              [ -f .env ] || [ ! -f .env.example ] || cp .env.example .env
+              if [ -f package-lock.json ]; then
+                npm ci --no-audit --no-fund && exit 0
+                s=$?
+                [ "$s" -eq 137 ] && exit 137
+                echo "npm ci recusou o package-lock.json (fora de sincronia com o package.json?): caindo no npm install, como no lyx-audit"
+              fi
+              npm install --no-audit --no-fund
+            '
+            s=$?
+            if [ "$s" -eq 0 ] || [ "$s" -eq 137 ]; then break; fi
+            [ "$tentativa" -eq 1 ] && echo "a instalação falhou (saída $s); tentando de novo"
+          done
+          set -e
+          if [ "$s" -eq 137 ]; then echo "Instalar dependências" >> "$RUNNER_TEMP/sem-memoria"; exit 0; fi
+          exit "$s"
+
+      - name: Typecheck
+        run: |
+          if [ -s "$RUNNER_TEMP/sem-memoria" ]; then echo "pulado: faltou memória antes"; exit 0; fi
+          set +e
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w --env-file "$RUNNER_TEMP/ci.env" "$IMAGEM" sh -c '
+            if node -e "process.exit(require(\"./package.json\").scripts?.typecheck ? 0 : 1)"; then npm run typecheck
+            elif [ -f tsconfig.json ]; then npx --no-install tsc --noEmit
+            else echo "== sem typecheck neste front"; fi
+          '
+          s=$?
+          set -e
+          if [ "$s" -eq 137 ]; then echo "Typecheck" >> "$RUNNER_TEMP/sem-memoria"; exit 0; fi
+          exit "$s"
+
+      - name: Lint
+        env:
+          ARQUIVOS: ${{ inputs.arquivos }}
+        run: |
+          if [ -s "$RUNNER_TEMP/sem-memoria" ]; then echo "pulado: faltou memória antes"; exit 0; fi
+          set +e
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/ferramenta:/ferramenta:ro" -w /w --env-file "$RUNNER_TEMP/ci.env" -e ARQUIVOS "$IMAGEM" \
+            sh -c 'git config --global --add safe.directory /w && node /ferramenta/lint-da-resolucao.mjs'
+          s=$?
+          set -e
+          if [ "$s" -eq 137 ]; then echo "Lint" >> "$RUNNER_TEMP/sem-memoria"; exit 0; fi
+          exit "$s"
+
+      - name: Specs dos arquivos
+        env:
+          ARQUIVOS: ${{ inputs.arquivos }}
+        run: |
+          if [ -s "$RUNNER_TEMP/sem-memoria" ]; then echo "pulado: faltou memória antes"; exit 0; fi
+          set +e
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w --env-file "$RUNNER_TEMP/ci.env" -e ARQUIVOS "$IMAGEM" sh -c '
+            set -euf
+            specs=""
+            for f in $(echo "$ARQUIVOS" | tr "," " "); do
+              case "$f" in
+                *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx|*.test.js|*.test.jsx|*.spec.js|*.spec.jsx) [ -f "$f" ] && specs="$specs $f" ;;
+                *.ts|*.tsx|*.js|*.jsx)
+                  b="${f%.*}"
+                  for e in test.ts test.tsx spec.ts spec.tsx; do [ -f "$b.$e" ] && specs="$specs $b.$e"; done ;;
+              esac
+            done
+            if [ -z "$specs" ]; then echo "== sem teste para os arquivos"; exit 0; fi
+            echo "== testes:$specs"
+            npx --no-install vitest run --passWithNoTests $specs
+          '
+          s=$?
+          set -e
+          if [ "$s" -eq 137 ]; then echo "Specs dos arquivos" >> "$RUNNER_TEMP/sem-memoria"; exit 0; fi
+          exit "$s"
+
+      - name: Sem memória
+        run: |
+          if [ -s "$RUNNER_TEMP/sem-memoria" ]; then
+            echo "::error::a máquina ficou sem memória em: $(tr '\n' ' ' < "$RUNNER_TEMP/sem-memoria"). Não é problema do código da PR."
+            exit 1
+          fi
+          echo "memória ok"
