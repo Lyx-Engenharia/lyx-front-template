@@ -59,6 +59,22 @@ O CI instala com `npm ci`. Lock fora de sincronia com o `package.json` cai no `n
 - `coverage/lcov.info` depois do `test:coverage`: o gate de cobertura e a catraca leem esse arquivo. O `vitest.config.ts` daqui já grava ele.
 - jsdom 30 pede Node 22.22.2 ou mais novo, e o padrão do reusable é o Node 20. O `pr.yml` daqui já traz `node-version: '24'` no `with:`.
 
+## Resolução automática de conflito (agente de PRs)
+
+Desde 30/11/2026 os fronts resolvem conflito com a main sozinhos, como o monolito. Para ligar, copie os dois arquivos, sem mudar nome, título do run, inputs nem o id do job (são o contrato com o agente de PRs):
+
+| Daqui | Para o front |
+|---|---|
+| `consumidor/resolver-conflito.yml` | `.github/workflows/resolver-conflito.yml` |
+| `consumidor/checar-resolucao-ia.yml` | `.github/workflows/checar-resolucao-ia.yml` |
+
+Quem dispara os dois é o agente, nunca uma pessoa:
+
+1. A PR fica em conflito com a main. O agente dispara o `resolver-conflito`, que chama o [`lyx-resolver-conflito.yml`](../.github/workflows/lyx-resolver-conflito.yml) daqui. Conflito só no `package-lock.json` é mecânico: o lockfile da main é regenerado pelo npm com o `package.json` juntado, e o merge vai para a branch lateral `conflito/pr-<n>-<main>`. O agente avança a branch da PR até ela.
+2. Qualquer outro conflito vai para a IA do agente. Ela resolve os trechos, publica o merge na lateral `conflito-ia/pr-<n>-<main>` e dispara o `checar-resolucao-ia`, que chama o [`lyx-checar-resolucao-ia.yml`](../.github/workflows/lyx-checar-resolucao-ia.yml): `npm ci`, `typecheck`, o lint dos arquivos reescritos (a junção não pode trazer erro de lint que nenhum dos lados tinha) e os testes do vitest desses arquivos. Só com a checagem verde o agente avança a PR.
+
+Nada disso mergeia: depois do avanço, o CI da PR (`pr.yml`) roda inteiro, como em qualquer commit. O que o agente não resolve vai para o autor, ou para quem aprova, com o motivo no comentário da PR e no painel do agente.
+
 ## Front com o lume
 
 O marcador é `lume.json` na raiz ou um `components.json` que contém `joaodadas/lume` ou `lume-ashmont`. Com ele:

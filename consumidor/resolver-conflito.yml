@@ -1,0 +1,49 @@
+name: Resolver conflito
+
+# Modelo do .github/workflows/resolver-conflito.yml de um front (30/11/2026).
+# Quem dispara é o agente de PRs, quando uma PR fica em conflito com a main:
+# conflito só no package-lock.json sai resolvido numa branch lateral, e o agente
+# avança a PR; o resto vai para a IA do agente (checar-resolucao-ia.yml). A
+# lógica mora no lyx-front-template: não copie a definição para cá.
+#
+# O nome do arquivo, o run-name e os inputs são o contrato com o agente: ele
+# acha o workflow pelo nome do arquivo, dispara com estes inputs e acha o run
+# pelo título. O input comentar existe porque o agente manda; ninguém comenta
+# na PR por aqui.
+run-name: "resolver-conflito pr=${{ inputs.pr }} main=${{ inputs.main }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Número da PR
+        required: true
+        type: string
+      main:
+        description: Commit da main que o agente viu
+        required: true
+        type: string
+      comentar:
+        description: "nao: o agente fala por este head (aqui ninguém comenta)"
+        required: false
+        default: sim
+        type: choice
+        options:
+          - sim
+          - nao
+
+permissions: {}
+
+concurrency:
+  group: resolver-conflito-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  resolver-conflito:
+    permissions:
+      contents: write # só o job publicar do reusable usa: empurra a branch lateral conflito/pr-<n>-<main>
+      pull-requests: read
+    uses: Lyx-Engenharia/lyx-front-template/.github/workflows/lyx-resolver-conflito.yml@main
+    with:
+      pr: ${{ inputs.pr }}
+      main: ${{ inputs.main }}
