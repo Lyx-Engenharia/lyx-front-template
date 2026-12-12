@@ -118,7 +118,7 @@ on:
 jobs:
   smoke:
     steps:
-      - run: curl -fsS https://distribuidor.lyxai.com.br/api/health
+      - run: curl -fsS https://distribuidor.hubtecnologia.com/api/health
       - run: npx playwright test --grep @smoke
 ```
 

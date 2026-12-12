@@ -23,7 +23,7 @@ import { SistemaAdminPanel, ChangePasswordCard } from "@lyxai/sistema-admin";
 // isto já vem pronto: importe `API_URL` de `@/lib/env`.
 const API =
   process.env.NEXT_PUBLIC_API_URL ||
-  (process.env.NODE_ENV === "production" ? "https://api.lyxai.com.br" : "http://localhost:3000");
+  (process.env.NODE_ENV === "production" ? "https://api.hubtecnologia.com" : "http://localhost:3000");
 
 export default function ConfiguracoesPage() {
   return (
@@ -38,13 +38,13 @@ export default function ConfiguracoesPage() {
 }
 ```
 
-- `apiUrl`: base do monolito, **sem barra final** e **sem `/api`** (ex: `https://api.lyxai.com.br`).
+- `apiUrl`: base do monolito, **sem barra final** e **sem `/api`** (ex: `https://api.hubtecnologia.com`).
 - `sistemaSlug`: o slug do sistema deste front (`contratos`, `credito`, ...).
 - `accent` (opcional): cor de destaque. Default teal Lyx.
 
 ## Pré-requisitos no backend
 
-1. A origin do front precisa estar em `TRUSTED_ORIGINS` (env do monolito no Dokploy) e compartilhar o cookie `Domain=.lyxai.com.br`. Em dev, adicione `http://localhost:<porta>` aos trusted origins.
+1. A origin do front precisa estar em `TRUSTED_ORIGINS` (env do monolito no Dokploy) e compartilhar o cookie `Domain=.hubtecnologia.com`. Em dev, adicione `http://localhost:<porta>` aos trusted origins.
 2. O usuário precisa ter sessão ativa no monolito (login via Hub ou SSO cross-subdomain).
 
 ## Autorização
