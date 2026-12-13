@@ -18,7 +18,7 @@ type Status =
   | { type: "error"; msg: string };
 
 export interface ChangePasswordCardProps {
-  /** Base URL do monolito (ex: https://hub.lyxai.com.br/api... sem o /api). */
+  /** Base URL do monolito (ex: https://hub.hubtecnologia.com/api... sem o /api). */
   apiUrl: string;
   accent?: string;
 }

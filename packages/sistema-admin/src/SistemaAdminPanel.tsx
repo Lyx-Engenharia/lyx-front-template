@@ -5,7 +5,7 @@ import { SistemaUsersManager } from "./users-manager";
 import { LYX_ACCENT, mutedStyle } from "./styles";
 
 export interface SistemaAdminPanelProps {
-  /** Base URL do monolito (sem barra final). Ex: https://hub.lyxai.com.br */
+  /** Base URL do monolito (sem barra final). Ex: https://hub.hubtecnologia.com */
   apiUrl: string;
   /** Slug do sistema deste front (ex: "contratos", "credito"). */
   sistemaSlug: string;
